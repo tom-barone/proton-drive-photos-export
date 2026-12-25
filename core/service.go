@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"log"
+	"path/filepath"
 	"sync"
 
 	"github.com/tom-barone/proton-drive-photos-export/core/ports/in"
@@ -72,10 +73,8 @@ func (s *Service) Scan(ctx context.Context) (int, int64, error) {
 
 // run holds the state shared by one Download's workers.
 type run struct {
-	pr *progress
-
-	mu      sync.Mutex
-	claimed map[string]string // local path -> linkID
+	pr      *progress
+	batches map[int64]*batch // by capture second; read-only
 }
 
 // Download fetches every job found by Scan into dir. Per-file failures
@@ -85,7 +84,7 @@ func (s *Service) Download(ctx context.Context, dir string) error {
 	if err := s.files.MkdirAll(dir); err != nil {
 		return err
 	}
-	r := &run{pr: &progress{total: int64(len(s.jobs))}, claimed: map[string]string{}}
+	r := &run{pr: &progress{total: int64(len(s.jobs))}, batches: batches(s.jobs)}
 	s.mu.Lock()
 	s.pr = r.pr
 	s.mu.Unlock()
@@ -126,23 +125,26 @@ feed:
 }
 
 func (s *Service) downloadOne(ctx context.Context, dir string, j out.Job, r *run) (skipped bool, err error) {
-	meta, err := s.drive.Stat(ctx, j.LinkID)
-	if err != nil {
+	b := r.batches[j.Taken.Unix()]
+	b.lookUp(ctx, s.drive)
+	if err := b.errs[j.LinkID]; err != nil {
 		return false, err
 	}
+	meta := b.metas[j.LinkID]
 	if !meta.Active {
 		return true, nil
 	}
 
-	ts := j.Taken
-	if ts.IsZero() {
-		ts = meta.Created
-	}
-	r.mu.Lock()
-	path := photoPath(dir, meta.Name, ts, j.LinkID, r.claimed)
-	r.mu.Unlock()
+	ts := timestamp(j, meta)
+	path := filepath.Join(dir, taggedName(meta.Name, ts, j.LinkID))
 	if s.files.Exists(path) {
 		return true, nil
+	}
+	if plain := plainName(meta.Name, ts); b.unique(plain) {
+		path = filepath.Join(dir, plain)
+		if s.files.Exists(path) {
+			return true, nil
+		}
 	}
 
 	return false, s.files.WriteFile(path, ts, func(w io.Writer) error {
