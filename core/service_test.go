@@ -275,7 +275,7 @@ func TestDownloadSkipsInactive(t *testing.T) {
 
 // Given two different photos with the same name and timestamp
 // When Download runs
-// Then both are written, the second under a disambiguated name
+// Then both are written under names containing their link IDs
 func TestDownloadCollision(t *testing.T) {
 	ts := time.Unix(1700000000, 0)
 	meta := out.FileMeta{Name: "a.jpg", Active: true}
@@ -291,6 +291,129 @@ func TestDownloadCollision(t *testing.T) {
 	}
 	if f.Len() != 2 {
 		t.Fatalf("got %d files, want 2", f.Len())
+	}
+	for id, want := range map[string]string{"link1xxx": "1", "link2xxx": "2"} {
+		file, _ := f.Get(filepath.Join("out", stamp(ts)+"_"+id+"_a.jpg"))
+		if string(file.Data) != want {
+			t.Fatalf("got %q for %s, want %q", file.Data, id, want)
+		}
+	}
+}
+
+// clashing returns a drive with photos A and B, which share a name and
+// capture time, and the paths they can be saved under.
+func clashing() (d *memory.Drive, plain, pathA, pathB string) {
+	ts := time.Unix(1700000000, 0)
+	meta := out.FileMeta{Name: "a.jpg", Active: true}
+	d = &memory.Drive{
+		Jobs:    []out.Job{{LinkID: "linkAAAA", Taken: ts}, {LinkID: "linkBBBB", Taken: ts}},
+		Metas:   map[string]out.FileMeta{"linkAAAA": meta, "linkBBBB": meta},
+		Content: map[string][]byte{"linkAAAA": []byte("A"), "linkBBBB": []byte("B")},
+	}
+	prefix := filepath.Join("out", stamp(ts))
+	return d, prefix + "_a.jpg", prefix + "_linkAAAA_a.jpg", prefix + "_linkBBBB_a.jpg"
+}
+
+// wantFile fails the test unless path holds data.
+func wantFile(t *testing.T, f *memory.Files, path, data string) {
+	t.Helper()
+	if file, ok := f.Get(path); !ok || string(file.Data) != data {
+		t.Fatalf("%s: got (%q, %v), want (%q, true)", path, file.Data, ok, data)
+	}
+}
+
+// Given two clashing photos, one of which failed its lookup last run
+// When Download runs again
+// Then the missing photo is saved and the other is not saved twice
+func TestDownloadCollisionAfterFailedLookup(t *testing.T) {
+	d, _, pathA, pathB := clashing()
+	f := &memory.Files{}
+	d.Errs = map[string]error{"linkAAAA": errors.New("network")}
+	if err := scanned(t, d, f).Download(ctx, "out"); err != nil {
+		t.Fatal(err)
+	}
+	d.Errs = nil
+	if err := scanned(t, d, f).Download(ctx, "out"); err != nil {
+		t.Fatal(err)
+	}
+	wantFile(t, f, pathA, "A")
+	wantFile(t, f, pathB, "B")
+	if f.Len() != 2 {
+		t.Fatalf("got %d files, want 2", f.Len())
+	}
+}
+
+// Given two clashing photos, only one of which was saved last run
+// When Download runs again with the photos in the opposite order
+// Then the missing photo is saved and the other is not saved twice
+func TestDownloadCollisionIgnoresOrder(t *testing.T) {
+	for _, saved := range []string{"A", "B"} {
+		d, _, pathA, pathB := clashing()
+		f := &memory.Files{}
+		f.Put(map[string]string{"A": pathA, "B": pathB}[saved], []byte(saved), time.Time{})
+		d.Jobs[0], d.Jobs[1] = d.Jobs[1], d.Jobs[0]
+		if err := scanned(t, d, f).Download(ctx, "out"); err != nil {
+			t.Fatal(err)
+		}
+		wantFile(t, f, pathA, "A")
+		wantFile(t, f, pathB, "B")
+		if f.Len() != 2 {
+			t.Fatalf("got %d files, want 2", f.Len())
+		}
+	}
+}
+
+// Given a folder where an older version saved B twice and never saved A
+// When Download runs
+// Then A is saved and the existing files are left alone
+func TestDownloadCollisionRepairsFolder(t *testing.T) {
+	d, plain, pathA, pathB := clashing()
+	f := &memory.Files{}
+	f.Put(plain, []byte("B"), time.Time{})
+	f.Put(pathB, []byte("B"), time.Time{})
+	if err := scanned(t, d, f).Download(ctx, "out"); err != nil {
+		t.Fatal(err)
+	}
+	wantFile(t, f, pathA, "A")
+	wantFile(t, f, pathB, "B")
+	wantFile(t, f, plain, "B")
+}
+
+// Given a live photo whose video failed its lookup last run
+// When Download runs again
+// Then the video is saved and the picture is not saved twice
+func TestDownloadRecognisesTaggedName(t *testing.T) {
+	d, _, _, _ := clashing()
+	d.Metas["linkBBBB"] = out.FileMeta{Name: "a.mov", Active: true}
+	d.Errs = map[string]error{"linkBBBB": errors.New("network")}
+	f := &memory.Files{}
+	if err := scanned(t, d, f).Download(ctx, "out"); err != nil {
+		t.Fatal(err)
+	}
+	d.Errs = nil
+	s := scanned(t, d, f)
+	if err := s.Download(ctx, "out"); err != nil {
+		t.Fatal(err)
+	}
+	if p := s.Progress(); p.Skipped != 1 || p.Done != 1 || f.Len() != 2 {
+		t.Fatalf("got %d skipped, %d done, %d files; want 1, 1, 2", p.Skipped, p.Done, f.Len())
+	}
+}
+
+// Given photos sharing a capture time but not a name
+// When Download runs
+// Then they keep their plain names and each is looked up once
+func TestDownloadSameSecondKeepsPlainNames(t *testing.T) {
+	d, plain, _, _ := clashing()
+	d.Metas["linkBBBB"] = out.FileMeta{Name: "b.jpg", Active: true}
+	f := &memory.Files{}
+	if err := scanned(t, d, f).Download(ctx, "out"); err != nil {
+		t.Fatal(err)
+	}
+	wantFile(t, f, plain, "A")
+	wantFile(t, f, filepath.Join(filepath.Dir(plain), stamp(d.Jobs[0].Taken)+"_b.jpg"), "B")
+	if got := d.StatCalls.Load(); got != 2 {
+		t.Fatalf("got %d lookups, want 2", got)
 	}
 }
 
