@@ -50,6 +50,34 @@ func TestWriteFileFailureLeavesNothing(t *testing.T) {
 	}
 }
 
+// Given an interrupted write and another write to the same destination
+// When the second write completes before the first one fails
+// Then the completed file contains only the second write's data
+func TestWriteFileOverlappingWrites(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "a.jpg")
+	files := Files{}
+	interrupted := errors.New("interrupted")
+	err := files.WriteFile(path, time.Now(), func(first io.Writer) error {
+		if err := files.WriteFile(path, time.Now(), func(second io.Writer) error {
+			_, err := io.WriteString(second, "complete")
+			return err
+		}); err != nil {
+			return err
+		}
+		if _, err := io.WriteString(first, "partial"); err != nil {
+			return err
+		}
+		return interrupted
+	})
+	if !errors.Is(err, interrupted) {
+		t.Fatalf("got %v, want interruption", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || string(data) != "complete" {
+		t.Fatalf("got (%q, %v), want (complete, nil)", data, err)
+	}
+}
+
 // Given an existing and a missing path
 // When Exists is called for each
 // Then only the existing path is reported
