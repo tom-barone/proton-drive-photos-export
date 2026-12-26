@@ -42,6 +42,26 @@ func TestPhotoPathUsesUTC(t *testing.T) {
 	}
 }
 
+// Given an original name that exceeds the remaining filename budget
+// When photoPath shortens it
+// Then the complete ID and as much of the original name as fits are retained
+func TestPhotoPathLongName(t *testing.T) {
+	const prefix = "20231114_221320~32c0ccb1ea8b5a1620d7ade45822fa3df4fb8e6625486ef3ac97665bbb1a80f3_"
+	const budget = 255 - len(prefix)
+	for _, tc := range []struct{ label, name, want string }{
+		{"unicode stem", strings.Repeat("📷", 80) + ".jpg", strings.Repeat("📷", (budget-4)/4) + ".jpg"},
+		{"long extension", "a." + strings.Repeat("x", 300), "a." + strings.Repeat("x", budget-2)},
+		{"trailing space after truncation", strings.Repeat("a", budget-1) + " b", strings.Repeat("a", budget-1)},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			got := photoPath("out", tc.name, time.Unix(1700000000, 0), "link1")
+			if want := filepath.Join("out", prefix+tc.want); got != want {
+				t.Fatalf("got %q, want %q", got, want)
+			}
+		})
+	}
+}
+
 // Given a decrypted name containing a path separator
 // When sanitizeName runs
 // Then the separator is replaced

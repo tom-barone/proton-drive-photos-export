@@ -7,13 +7,27 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
+
+const maxFilenameBytes = 255
 
 // The tilde after the UTC timestamp distinguishes these paths from older
 // exports, which always used an underscore there.
 func photoPath(dir, name string, ts time.Time, linkID string) string {
 	prefix := fmt.Sprintf("%s~%x_", ts.UTC().Format("20060102_150405"), sha256.Sum256([]byte(linkID)))
 	name = sanitizeName(name)
+	if budget := maxFilenameBytes - len(prefix); len(name) > budget {
+		ext := filepath.Ext(name)
+		if len(ext) > budget {
+			ext = ""
+		}
+		end := budget - len(ext)
+		for !utf8.RuneStart(name[end]) {
+			end--
+		}
+		name = strings.TrimRight(name[:end]+ext, ". ")
+	}
 	return filepath.Join(dir, prefix+name)
 }
 

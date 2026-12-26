@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -311,6 +312,7 @@ func TestDownloadCollision(t *testing.T) {
 		{"creation time matches capture time", "a.jpg", "a.jpg", time.Time{}, false},
 		{"case only", "A.jpg", "a.JPG", ts, false},
 		{"original looks tagged", "a.jpg", "abcdefgh_a.jpg", ts, true},
+		{"long Unicode name", strings.Repeat("📷", 80) + ".jpg", "a.jpg", ts, false},
 	} {
 		t.Run(tc.label, func(t *testing.T) {
 			dir := t.TempDir()
