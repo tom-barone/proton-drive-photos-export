@@ -3,20 +3,21 @@ package core
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/tom-barone/proton-drive-photos-export/adapters/out/localfs"
 	"github.com/tom-barone/proton-drive-photos-export/adapters/out/memory"
+	"github.com/tom-barone/proton-drive-photos-export/core/ports/in"
 	"github.com/tom-barone/proton-drive-photos-export/core/ports/out"
 )
 
 var ctx = context.Background()
 
-func stamp(ts time.Time) string { return ts.UTC().Format("20060102_150405") }
-
 // scanned returns a service that has already scanned the fake drive.
-func scanned(t *testing.T, d *memory.Drive, f *memory.Files) *Service {
+func scanned(t *testing.T, d *memory.Drive, f out.Files) *Service {
 	t.Helper()
 	s := New(d, f)
 	if _, _, err := s.Scan(ctx); err != nil {
@@ -185,7 +186,7 @@ func TestDownloadWritesFile(t *testing.T) {
 	if err := s.Download(ctx, "out"); err != nil {
 		t.Fatal(err)
 	}
-	file, ok := f.Get(filepath.Join("out", stamp(ts)+"_IMG_1.jpg"))
+	file, ok := f.Get(photoPath("out", "IMG_1.jpg", ts, "l1"))
 	if !ok || string(file.Data) != "data" {
 		t.Fatalf("got (%q, %v), want (data, true)", file.Data, ok)
 	}
@@ -206,7 +207,7 @@ func TestDownloadFallsBackToCreated(t *testing.T) {
 	if err := s.Download(ctx, "out"); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := f.Get(filepath.Join("out", stamp(created)+"_a.jpg")); !ok {
+	if _, ok := f.Get(photoPath("out", "a.jpg", created, "l1")); !ok {
 		t.Fatal("file not written under creation-time name")
 	}
 }
@@ -226,7 +227,7 @@ func TestDownloadForwardsModTime(t *testing.T) {
 	if err := s.Download(ctx, "out"); err != nil {
 		t.Fatal(err)
 	}
-	file, _ := f.Get(filepath.Join("out", stamp(ts)+"_a.jpg"))
+	file, _ := f.Get(photoPath("out", "a.jpg", ts, "l1"))
 	if !file.ModTime.Equal(ts) {
 		t.Fatalf("got mod time %v, want %v", file.ModTime, ts)
 	}
@@ -244,12 +245,13 @@ func TestDownloadSkipsExisting(t *testing.T) {
 	}
 	f := &memory.Files{}
 	old := time.Unix(1, 0)
-	f.Put(filepath.Join("out", stamp(ts)+"_a.jpg"), []byte("old"), old)
+	path := photoPath("out", "a.jpg", ts, "l1")
+	f.Put(path, []byte("old"), old)
 	s := scanned(t, d, f)
 	if err := s.Download(ctx, "out"); err != nil {
 		t.Fatal(err)
 	}
-	file, _ := f.Get(filepath.Join("out", stamp(ts)+"_a.jpg"))
+	file, _ := f.Get(path)
 	if string(file.Data) != "old" {
 		t.Fatalf("existing file was rewritten to %q", file.Data)
 	}
@@ -273,24 +275,102 @@ func TestDownloadSkipsInactive(t *testing.T) {
 	}
 }
 
-// Given two different photos with the same name and timestamp
-// When Download runs
-// Then both are written, the second under a disambiguated name
-func TestDownloadCollision(t *testing.T) {
-	ts := time.Unix(1700000000, 0)
-	meta := out.FileMeta{Name: "a.jpg", Active: true}
-	d := &memory.Drive{
-		Jobs:    []out.Job{{LinkID: "link1xxxx", Taken: ts}, {LinkID: "link2xxxx", Taken: ts}},
-		Metas:   map[string]out.FileMeta{"link1xxxx": meta, "link2xxxx": meta},
-		Content: map[string][]byte{"link1xxxx": []byte("1"), "link2xxxx": []byte("2")},
-	}
-	f := &memory.Files{}
-	s := scanned(t, d, f)
-	if err := s.Download(ctx, "out"); err != nil {
+func downloadToDisk(t *testing.T, d *memory.Drive, dir string) in.Progress {
+	t.Helper()
+	s := scanned(t, d, localfs.Files{})
+	if err := s.Download(ctx, dir); err != nil {
 		t.Fatal(err)
 	}
-	if f.Len() != 2 {
-		t.Fatalf("got %d files, want 2", f.Len())
+	return s.Progress()
+}
+
+func wantFileContents(t *testing.T, path, want string) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != want {
+		t.Fatalf("%s contains %q, want %q", path, data, want)
+	}
+}
+
+// Given photos with potentially colliding filenames
+// When the export resumes or repeats in a different order
+// Then each photo keeps its own file across runs
+func TestDownloadCollision(t *testing.T) {
+	const a, b = "abcdefghA", "abcdefghB"
+	ts := time.Unix(1700000000, 0)
+	for _, tc := range []struct {
+		label, nameA, nameB string
+		takenB              time.Time
+		failFirstLookup     bool
+	}{
+		{"failed lookup", "a.jpg", "a.jpg", ts, true},
+		{"shared ID prefix", "a.jpg", "a.jpg", ts, false},
+		{"creation time matches capture time", "a.jpg", "a.jpg", time.Time{}, false},
+		{"case only", "A.jpg", "a.JPG", ts, false},
+		{"original looks tagged", "a.jpg", "abcdefgh_a.jpg", ts, true},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			dir := t.TempDir()
+			d := &memory.Drive{
+				Jobs: []out.Job{{LinkID: b, Taken: tc.takenB}, {LinkID: a, Taken: ts}},
+				Metas: map[string]out.FileMeta{
+					a: {Name: tc.nameA, Active: true},
+					b: {Name: tc.nameB, Created: ts, Active: true},
+				},
+				Content: map[string][]byte{a: []byte("A"), b: []byte("B")},
+			}
+			var wantSkipped int64
+			if tc.failFirstLookup {
+				d.Errs = map[string]error{a: errors.New("lookup failed")}
+				if p := downloadToDisk(t, d, dir); p.Failed != 1 || p.Done != 1 {
+					t.Fatalf("partial export: %+v", p)
+				}
+				d.Errs = nil
+				d.Jobs[0], d.Jobs[1] = d.Jobs[1], d.Jobs[0]
+				wantSkipped = 1
+			}
+			if p := downloadToDisk(t, d, dir); p.Failed != 0 || p.Skipped != wantSkipped {
+				t.Fatalf("export: %+v, want %d skipped and no failures", p, wantSkipped)
+			}
+			wantFileContents(t, photoPath(dir, tc.nameA, ts, a), "A")
+			wantFileContents(t, photoPath(dir, tc.nameB, ts, b), "B")
+			entries, err := os.ReadDir(dir)
+			if err != nil || len(entries) != 2 {
+				t.Fatalf("exported entries: %v, error: %v", entries, err)
+			}
+			d.Jobs[0], d.Jobs[1] = d.Jobs[1], d.Jobs[0]
+			if p := downloadToDisk(t, d, dir); p.Skipped != 2 {
+				t.Fatalf("repeat export: %+v", p)
+			}
+		})
+	}
+}
+
+// Given an older export containing both legacy filename formats
+// When the photo is exported to the same directory
+// Then the new copy is saved alongside the original files
+func TestDownloadKeepsLegacyFiles(t *testing.T) {
+	dir := t.TempDir()
+	ts := time.Unix(1700000000, 0)
+	const id = "abcdefghA"
+	legacy := []string{"20231114_221320_a.jpg", "20231114_221320_abcdefgh_a.jpg"}
+	for _, name := range legacy {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(name), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d := &memory.Drive{
+		Jobs:    []out.Job{{LinkID: id, Taken: ts}},
+		Metas:   map[string]out.FileMeta{id: {Name: "a.jpg", Active: true}},
+		Content: map[string][]byte{id: []byte("new photo")},
+	}
+	downloadToDisk(t, d, dir)
+	wantFileContents(t, photoPath(dir, "a.jpg", ts, id), "new photo")
+	for _, name := range legacy {
+		wantFileContents(t, filepath.Join(dir, name), name)
 	}
 }
 

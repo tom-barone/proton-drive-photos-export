@@ -1,25 +1,20 @@
 package core
 
 import (
+	"crypto/sha256"
+	"fmt"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
 )
 
-// photoPath returns a deterministic destination path. The timestamp is
-// in UTC so the name does not depend on the computer's time zone. If a
-// different link already claimed the same path this run, the link ID
-// disambiguates.
-func photoPath(dir, name string, ts time.Time, linkID string, claimed map[string]string) string {
+// The tilde after the UTC timestamp distinguishes these paths from older
+// exports, which always used an underscore there.
+func photoPath(dir, name string, ts time.Time, linkID string) string {
+	prefix := fmt.Sprintf("%s~%x_", ts.UTC().Format("20060102_150405"), sha256.Sum256([]byte(linkID)))
 	name = sanitizeName(name)
-	stamp := ts.UTC().Format("20060102_150405")
-	path := filepath.Join(dir, stamp+"_"+name)
-	if owner, ok := claimed[path]; ok && owner != linkID {
-		path = filepath.Join(dir, stamp+"_"+linkID[:min(8, len(linkID))]+"_"+name)
-	}
-	claimed[path] = linkID
-	return path
+	return filepath.Join(dir, prefix+name)
 }
 
 var reservedName = regexp.MustCompile(`^(?i)(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)`)

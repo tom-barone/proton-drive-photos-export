@@ -70,14 +70,6 @@ func (s *Service) Scan(ctx context.Context) (int, int64, error) {
 	return len(jobs), usedBytes, nil
 }
 
-// run holds the state shared by one Download's workers.
-type run struct {
-	pr *progress
-
-	mu      sync.Mutex
-	claimed map[string]string // local path -> linkID
-}
-
 // Download fetches every job found by Scan into dir. Per-file failures
 // are counted and logged, never fatal; the returned error is only the
 // context's.
@@ -85,9 +77,9 @@ func (s *Service) Download(ctx context.Context, dir string) error {
 	if err := s.files.MkdirAll(dir); err != nil {
 		return err
 	}
-	r := &run{pr: &progress{total: int64(len(s.jobs))}, claimed: map[string]string{}}
+	pr := &progress{total: int64(len(s.jobs))}
 	s.mu.Lock()
-	s.pr = r.pr
+	s.pr = pr
 	s.mu.Unlock()
 
 	ch := make(chan out.Job)
@@ -97,14 +89,14 @@ func (s *Service) Download(ctx context.Context, dir string) error {
 		go func() {
 			defer wg.Done()
 			for j := range ch {
-				switch skip, err := s.downloadOne(ctx, dir, j, r); {
+				switch skip, err := s.downloadOne(ctx, dir, j, pr); {
 				case err != nil:
 					log.Printf("FAIL %s: %v", j.LinkID, err)
-					r.pr.failed.Add(1)
+					pr.failed.Add(1)
 				case skip:
-					r.pr.skipped.Add(1)
+					pr.skipped.Add(1)
 				default:
-					r.pr.done.Add(1)
+					pr.done.Add(1)
 				}
 			}
 		}()
@@ -125,7 +117,7 @@ feed:
 	return ctx.Err()
 }
 
-func (s *Service) downloadOne(ctx context.Context, dir string, j out.Job, r *run) (skipped bool, err error) {
+func (s *Service) downloadOne(ctx context.Context, dir string, j out.Job, pr *progress) (skipped bool, err error) {
 	meta, err := s.drive.Stat(ctx, j.LinkID)
 	if err != nil {
 		return false, err
@@ -138,15 +130,13 @@ func (s *Service) downloadOne(ctx context.Context, dir string, j out.Job, r *run
 	if ts.IsZero() {
 		ts = meta.Created
 	}
-	r.mu.Lock()
-	path := photoPath(dir, meta.Name, ts, j.LinkID, r.claimed)
-	r.mu.Unlock()
+	path := photoPath(dir, meta.Name, ts, j.LinkID)
 	if s.files.Exists(path) {
 		return true, nil
 	}
 
 	return false, s.files.WriteFile(path, ts, func(w io.Writer) error {
-		return s.drive.Fetch(ctx, j.LinkID, &countingWriter{w, &r.pr.bytes})
+		return s.drive.Fetch(ctx, j.LinkID, &countingWriter{w, &pr.bytes})
 	})
 }
 

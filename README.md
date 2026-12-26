@@ -14,7 +14,7 @@ As of writing, the only official way to download all your photos from Proton Dri
 ## Features
 
 - Already downloaded files are skipped if you stop the app and restart it later, as long as you save to the same folder. The folder is remembered between launches.
-- Files are named `YYYYMMDD_HHMMSS_<original name>`, using the capture time in UTC.
+- Files are named `YYYYMMDD_HHMMSS~<id>_<original name>`. The timestamp is the capture time in UTC, or the creation time if the capture time is missing. The ID is a SHA-256 hash of the Proton link ID, so photos with the same name and timestamp get separate files.
 - Supports TOTP Two Factor Authentication (2FA).
 
 ## Install
